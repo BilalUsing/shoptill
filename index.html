@@ -84,6 +84,14 @@ body.refund .total-box{background:linear-gradient(160deg,#ef4444,#991b1b)!import
 .stepper b{min-width:30px;text-align:center;font-size:18px}
 .line .del{color:var(--bad);font-size:18px}
 .lowstock{color:var(--bad);font-weight:700}
+.tag.green{background:var(--green-bg);color:var(--green-ink);font-weight:700}
+:root[data-bold] .tag.green{font-weight:900}
+.tag.amber{background:var(--warn-bg);color:var(--warn-ink);font-weight:700}
+:root[data-bold] .tag.amber{font-weight:900}
+#basket .offerline{background:var(--green-bg);cursor:default}
+#basket .offerline .nm,#basket .offerline .amt{color:var(--green-ink)}
+.offerrow{display:flex;align-items:center;gap:8px;font-weight:600}
+.offerrow input{flex:1;min-width:0}
 .qk.add{background:transparent;border-style:dashed;color:var(--muted)}
 [data-theme="dark"] .total-box{border:1px solid var(--line)}
 .qk .qn{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
@@ -184,6 +192,11 @@ body.refund .total-box{background:var(--bad)}
 .form{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 .form label{display:flex;flex-direction:column;gap:4px;font-size:14px;color:var(--label);font-weight:600}
 .form .wide{grid-column:1/-1}
+.pricehint{display:flex;align-items:center;gap:10px;background:var(--green-bg);color:var(--green-ink);border-radius:10px;padding:8px 12px;font-size:15px}
+.pricehint[hidden]{display:none}
+.pricehint span{flex:1;min-width:0}
+.pricehint .btn{flex:none}
+:root[data-bold] .pricehint b{font-weight:900}
 .form input:not([type=checkbox]),.form select,.form textarea{height:50px;padding:0 12px;border:1px solid var(--border);border-radius:10px;background:var(--panel);font-weight:400;color:var(--ink)}
 .form textarea{height:80px;padding:10px 12px}
 .form input[readonly]{background:var(--soft)}
@@ -349,6 +362,7 @@ body.refund .total-box{background:var(--bad)}
     <div class="basket-foot">
       <button class="btn" id="btnRefund">↩ Refund</button>
       <button class="btn" id="btnReprint">🧾 Reprint</button>
+      <button class="btn" id="btnDisc">🏷 Discount</button>
       <button class="btn" id="btnNoSale" hidden>💷 Open drawer</button>
       <span style="flex:1"></span>
       <button class="btn danger" id="btnClear">🗑 Clear sale</button>
@@ -378,12 +392,15 @@ body.refund .total-box{background:var(--bad)}
     <select id="pFilter">
       <option value="">All products</option>
       <option value="noprice">No price yet</option>
+      <option value="guessed">Guessed prices (to check)</option>
       <option value="low">Low stock (3 or less)</option>
       <option value="quick">Quick keys</option>
       <option value="age">Age restricted</option>
+      <option value="offer">On multi-buy offer</option>
     </select>
     <button class="btn primary" id="pAdd">+ Add product</button>
     <button class="btn" id="pImport">Import price file (CSV)</button>
+    <button class="btn" id="pFill">Fill missing prices</button>
     <input type="file" id="pImportFile" accept=".csv,.txt,.tsv" hidden>
   </div>
   <div class="muted">Tip: scan a barcode while on this screen to open that product, or create it if it's new.</div>
@@ -591,9 +608,71 @@ async function lookupName(code) {
   if (/^\d{12}$/.test(code)) tries.push('0' + code);     // UPC-A vs EAN-13
   if (/^0\d{12}$/.test(code)) tries.push(code.slice(1));
   for (const c of tries) { const r = await dbGet('catalog', c); if (r) return { status: 'found', name: r.n, source: 'offline' }; }
-  if (!cfg.onlineLookup) return { status: 'notfound', source: 'offline' };
+  if (!cfg.onlineLookup) return { status: 'notfound', source: 'offline', listEmpty: !(await req(os('catalog').count())) };
   const r = await lookupOFF(code); r.source = 'online'; return r;
 }
+// ---------- price suggestions for new products ----------
+// Guesses from products already priced on this till: similar name, same size and pack count,
+// and a barcode that starts the same (same maker / same range, e.g. other crisp flavours).
+const HINT_SKIP = new Set('the and with of in for pack pk can cans bottle bottles bar bars bag pmp pm price marked'.split(' '));
+function nameInfo(name) {
+  const s = ' ' + String(name || '').toLowerCase().replace(/&/g, ' and ') + ' ';
+  const pk = s.match(/(\d+)\s*x\s*\d/) || s.match(/\bx\s*(\d+)\b/) || s.match(/(\d+)\s*(?:pk|pack)\b/);
+  const sz = s.match(/(\d+(?:\.\d+)?)\s*(ml|cl|ltr|litres?|l|kg|g)\b/);
+  let size = '';
+  if (sz) {
+    const v = parseFloat(sz[1]), u = sz[2];
+    size = u === 'ml' ? Math.round(v) + 'ml' : u === 'cl' ? Math.round(v * 10) + 'ml' : u[0] === 'l' ? Math.round(v * 1000) + 'ml' : u === 'kg' ? Math.round(v * 1000) + 'g' : Math.round(v * 10) / 10 + 'g';
+  }
+  const rest = s.replace(/\d+\s*x\s*(?=\d)|\bx\s*\d+\b|\d+\s*(?:pk|pack)\b/g, ' ').replace(/£?\d+(?:\.\d+)?\s*(?:ml|cl|ltr|litres?|l|kg|g|p|%|v)(?![a-z])/g, ' ');
+  const nums = (rest.match(/\d+/g) || []).sort().join(','); // "10 eggs", "12 year old", "9 rolls"
+  const all = rest.split(/[^a-z]+/).filter(w => w.length > 1 && !HINT_SKIP.has(w));
+  return { pack: pk ? +pk[1] : 1, size, nums, brand: all[0] || '', words: new Set(all) };
+}
+function priceInName(name) { // "Freddo 25p PMP", "Walkers PM £1.25"
+  const s = String(name || '');
+  if (!/\bPMP?\b|price.?marked/i.test(s)) return 0;
+  const m = s.match(/£\s?(\d+(?:\.\d{1,2})?)/) || s.match(/\b(\d{1,3})p\b/i);
+  return !m ? 0 : m[0].includes('£') ? Math.round(parseFloat(m[1]) * 100) : +m[1];
+}
+const infoCache = new WeakMap();
+const infoOf = p => { let i = infoCache.get(p); if (!i) infoCache.set(p, i = nameInfo(p.name)); return i; };
+function guessPrice(code, name, products) {
+  const pm = priceInName(name);
+  if (pm) return { price: pm, pmp: true, like: [] };
+  const me = nameInfo(name), found = [];
+  if (!me.words.size) return null;
+  for (const p of products) {
+    if (!p.price || p.open || p.barcode === code) continue;
+    const o = infoOf(p);
+    if (o.pack !== me.pack || o.nums !== me.nums || me.size !== o.size) continue; // a 6-pack, 10 eggs or a bigger bottle costs more
+    let common = 0; for (const w of me.words) if (o.words.has(w)) common++;
+    let pre = 0; while (pre < code.length && code[pre] === p.barcode[pre]) pre++;
+    if (code.length < 12 || code.length !== p.barcode.length) pre = 0;
+    if (o.brand !== me.brand && pre < 7) continue; // different maker
+    let score = common / (me.words.size + o.words.size - common);
+    score += pre >= 11 ? .45 : pre >= 9 ? .25 : pre >= 7 ? .1 : 0;
+    if (me.size) score += .15;
+    if (score >= .5) found.push({ p, score });
+  }
+  if (!found.length) return roughPrice(code, me, products);
+  found.sort((a, b) => b.score - a.score);
+  const top = found.filter(x => x.score >= found[0].score - .1).slice(0, 5), votes = new Map();
+  for (const x of top) votes.set(x.p.price, (votes.get(x.p.price) || 0) + x.score);
+  const price = [...votes].sort((a, b) => b[1] - a[1])[0][0];
+  return { price, like: top.filter(x => x.p.price === price).slice(0, 2).map(x => x.p), mixed: votes.size > 1 };
+}
+// nothing close: the typical price of items the same size (preferably sharing a word, e.g. "crisps", "cider")
+function roughPrice(code, me, products) {
+  if (!me.size) return null;
+  const same = products.filter(p => p.price && !p.open && p.barcode !== code && infoOf(p).size === me.size && infoOf(p).pack === me.pack);
+  const near = same.filter(p => [...me.words].some(w => w !== me.brand && infoOf(p).words.has(w)));
+  if (near.length < 3) return null;
+  const pool = near;
+  const prices = pool.map(p => p.price).sort((a, b) => a - b);
+  return { price: prices[prices.length >> 1], like: [], rough: true, n: pool.length };
+}
+
 async function lookupOFF(code) {
   if (!navigator.onLine) return { status: 'offline' };
   const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), 6000);
@@ -918,27 +997,69 @@ async function addProduct(p) {
     if (!price) return;
     p.price = price; p.updated = Date.now(); await dbPut('products', p);
   }
-  let i = basket.findIndex(l => l.barcode === p.barcode && l.unit === price);
+  let i = basket.findIndex(l => l.barcode === p.barcode && l.unit === price && !l.manual);
   if (i >= 0) basket[i].qty++;
-  else { basket.push({ barcode: p.barcode, name: p.name, unit: price, qty: 1, age: p.age || 0 }); i = basket.length - 1; }
+  else {
+    const offer = !p.open && p.offer && p.offer.qty >= 2 && p.offer.price > 0 ? { qty: p.offer.qty, price: p.offer.price, name: p.offer.name || '' } : null;
+    basket.push({ barcode: p.barcode, name: p.name, unit: price, qty: 1, age: p.age || 0, offer }); i = basket.length - 1;
+  }
   beep();
   renderBasket(i);
 }
 
-const basketTotal = () => basket.reduce((s, l) => s + l.qty * l.unit, 0);
+// ---------- multi-buy offers and manual discounts ----------
+// Offer on a product: "qty for £price" (e.g. 2 for £2.50). Products with the same offer name mix & match.
+// Items whose price was changed by hand don't count towards offers (no double discount).
+let saleDisc = null; // manual discount on the whole sale: { type: 'pct' | 'amt', value }
+function offerDeals() {
+  const pools = {};
+  for (const l of basket) {
+    if (!l.offer || l.manual) continue;
+    const o = l.offer, key = (o.name ? 'g:' + o.name.trim().toLowerCase() : 'p:' + l.barcode) + '|' + o.qty + '|' + o.price;
+    const pool = pools[key] || (pools[key] = { o, label: o.name ? o.name.trim() : l.name, units: [] });
+    for (let k = 0; k < l.qty; k++) pool.units.push(l.unit);
+  }
+  const deals = [];
+  for (const key in pools) {
+    const { o, label, units } = pools[key], times = Math.floor(units.length / o.qty);
+    if (!times) continue;
+    units.sort((a, b) => b - a);
+    let discount = 0;
+    for (let d = 0; d < times; d++) discount += Math.max(0, units.slice(d * o.qty, (d + 1) * o.qty).reduce((s, u) => s + u, 0) - o.price);
+    if (discount > 0) deals.push({ label: `${o.qty} for ${gbp(o.price)} - ${label}`, times, discount });
+  }
+  return deals;
+}
+function basketSums() {
+  const sub = basket.reduce((s, l) => s + l.qty * l.unit, 0);
+  const deals = offerDeals(), offerOff = deals.reduce((s, d) => s + d.discount, 0);
+  const after = sub - offerOff;
+  const manualOff = !saleDisc ? 0 : saleDisc.type === 'pct' ? Math.round(after * Math.min(100, saleDisc.value) / 100) : Math.min(saleDisc.value, after);
+  return { sub, deals, offerOff, manualOff, total: after - manualOff };
+}
+const basketTotal = () => basketSums().total;
+const discLabel = () => saleDisc && saleDisc.type === 'pct' ? `Discount ${saleDisc.value}%` : 'Discount';
 
 function renderBasket(flashIdx = -1) {
   const el = $('#basket'), sign = refundMode ? -1 : 1;
+  if (!basket.length) saleDisc = null;
+  const sums = basketSums();
+  const extra = sums.deals.map(d => `
+    <div class="line offerline"><div><div class="nm">🏷 ${esc(d.label)}</div><div class="sub">Multi-buy${d.times > 1 ? ` × ${d.times}` : ''}</div></div><div></div>
+      <div class="amt">${gbp(-sign * d.discount)}</div><div></div></div>`).join('')
+    + (sums.manualOff ? `
+    <div class="line offerline" data-kind="disc"><div><div class="nm">🏷 ${esc(discLabel())}</div><div class="sub">Off the whole sale</div></div><div></div>
+      <div class="amt">${gbp(-sign * sums.manualOff)}</div><button class="del" data-a="deldisc" aria-label="Remove discount">✕</button></div>` : '');
   el.innerHTML = basket.length ? basket.map((l, i) => `
     <div class="line${i === flashIdx ? ' flash' : ''}" data-i="${i}">
-      <div data-a="edit"><div class="nm">${esc(l.name)}</div><div class="sub"><b class="price">${gbp(l.unit)}</b> each${l.age ? ` · ${l.age}+` : ''}</div></div>
+      <div data-a="edit"><div class="nm">${esc(l.name)}</div><div class="sub"><b class="price">${gbp(l.unit)}</b> each${l.manual ? ' · price changed' : ''}${l.offer && !l.manual ? ` · <span class="tag green">${l.offer.qty} for ${gbp(l.offer.price)}</span>` : ''}${l.age ? ` · ${l.age}+` : ''}</div></div>
       <div class="stepper"><button data-a="minus" aria-label="One less">−</button><b>${l.qty}</b><button data-a="plus" aria-label="One more">+</button></div>
       <div class="amt">${gbp(sign * l.qty * l.unit)}</div>
       <button class="del" data-a="del" aria-label="Remove">✕</button>
-    </div>`).join('') : `<div class="empty"><svg viewBox="0 0 120 70" aria-hidden="true"><g fill="currentColor"><rect x="8" y="6" width="4" height="50"/><rect x="16" y="6" width="2" height="50"/><rect x="22" y="6" width="6" height="50"/><rect x="32" y="6" width="2" height="50"/><rect x="38" y="6" width="4" height="50"/><rect x="46" y="6" width="2" height="50"/><rect x="52" y="6" width="6" height="50"/><rect x="62" y="6" width="2" height="50"/><rect x="68" y="6" width="4" height="50"/><rect x="76" y="6" width="2" height="50"/><rect x="82" y="6" width="6" height="50"/><rect x="92" y="6" width="2" height="50"/><rect x="98" y="6" width="4" height="50"/><rect x="106" y="6" width="6" height="50"/></g><rect x="2" y="29" width="116" height="3" rx="1.5" fill="#ef4444"/></svg>Scan a barcode to start a sale<br><small>or use 🔍 Find item, or tap a quick key</small></div>`;
+    </div>`).join('') + extra : `<div class="empty"><svg viewBox="0 0 120 70" aria-hidden="true"><g fill="currentColor"><rect x="8" y="6" width="4" height="50"/><rect x="16" y="6" width="2" height="50"/><rect x="22" y="6" width="6" height="50"/><rect x="32" y="6" width="2" height="50"/><rect x="38" y="6" width="4" height="50"/><rect x="46" y="6" width="2" height="50"/><rect x="52" y="6" width="6" height="50"/><rect x="62" y="6" width="2" height="50"/><rect x="68" y="6" width="4" height="50"/><rect x="76" y="6" width="2" height="50"/><rect x="82" y="6" width="6" height="50"/><rect x="92" y="6" width="2" height="50"/><rect x="98" y="6" width="4" height="50"/><rect x="106" y="6" width="6" height="50"/></g><rect x="2" y="29" width="116" height="3" rx="1.5" fill="#ef4444"/></svg>Scan a barcode to start a sale<br><small>or use 🔍 Find item, or tap a quick key</small></div>`;
   if (flashIdx >= 0) scrollRow(el, flashIdx);
   const n = basket.reduce((s, l) => s + l.qty, 0);
-  $('#total').textContent = gbp(sign * basketTotal());
+  $('#total').textContent = gbp(sign * sums.total);
   $('#itemCount').textContent = `${n} item${n === 1 ? '' : 's'}`;
   $('#totalLbl').textContent = refundMode ? 'Refund total' : 'Total';
   $('#refundBar').hidden = !refundMode;
@@ -950,6 +1071,7 @@ function renderBasket(flashIdx = -1) {
 
 $('#basket').onclick = e => {
   const row = e.target.closest('.line'); if (!row) return;
+  if (row.dataset.i == null) { if (actOf(e.target) === 'deldisc') { saleDisc = null; renderBasket(); } return; } // offer / discount lines
   const i = +row.dataset.i, l = basket[i], act = actOf(e.target);
   // quick buttons right on the line
   if (act === 'plus') { l.qty++; return renderBasket(); }
@@ -958,7 +1080,7 @@ $('#basket').onclick = e => {
   // tap the name: more options (change price)
   const b = openModal(`<h2>${esc(l.name)}</h2><p class="muted"><b class="price">${gbp(l.unit)}</b> each</p>
     <div class="qtyrow"><button class="btn" data-a="minus">−</button><b id="lq">${l.qty}</b><button class="btn" data-a="plus">+</button></div>
-    <div class="actions"><button class="btn danger" data-a="remove">Remove item</button><button class="btn" data-a="price">Change price</button><span class="spacer"></span><button class="btn primary" data-a="done">Done</button></div>`, 'narrow');
+    <div class="actions"><button class="btn danger" data-a="remove">Remove item</button><button class="btn" data-a="price">Change price / discount</button><span class="spacer"></span><button class="btn primary" data-a="done">Done</button></div>`, 'narrow');
   b.onclick = async ev => {
     const a = actOf(ev.target); if (!a) return;
     if (a === 'plus') l.qty++;
@@ -966,7 +1088,7 @@ $('#basket').onclick = e => {
     $('#lq', b) && ($('#lq', b).textContent = l.qty);
     if (a === 'remove') { basket.splice(i, 1); closeModal(); }
     if (a === 'done') closeModal();
-    if (a === 'price') { closeModal(); const v = await numpad(`New price: ${l.name}`, { initial: l.unit }); if (v) l.unit = v; }
+    if (a === 'price') { closeModal(); const v = await numpad(`New price: ${l.name}`, { initial: l.unit, hint: `Usual price <b class="price">${gbp(l.unit)}</b>. Items with a changed price don't count towards multi-buy offers.` }); if (v && v !== l.unit) { l.unit = v; l.manual = true; } }
     renderBasket();
   };
 };
@@ -1030,7 +1152,34 @@ tpShow();
 
 $('#btnType').onclick = async () => { const c = await textPrompt('Type barcode', { numeric: true, placeholder: 'e.g. 5000112548167' }); if (c) onScan(c); };
 $('#btnRefund').onclick = () => { refundMode = !refundMode; renderBasket(); };
-$('#btnClear').onclick = async () => { if (!basket.length) { refundMode = false; renderBasket(); return; } if (await ask('Clear this sale?', { yes: 'Clear', danger: true })) { basket = []; refundMode = false; ageOk = 0; renderBasket(); } };
+$('#btnClear').onclick = async () => { if (!basket.length) { refundMode = false; renderBasket(); return; } if (await ask('Clear this sale?', { yes: 'Clear', danger: true })) { basket = []; refundMode = false; ageOk = 0; saleDisc = null; renderBasket(); } };
+// manual discount on the whole sale (for one item: tap it -> "Change price / discount")
+$('#btnDisc').onclick = () => {
+  if (!basket.length) return toast('Add items to the sale first');
+  const s = basketSums();
+  const b = openModal(`<h2>Discount this sale</h2>
+    <p class="muted">Total before discount: <b class="price">${gbp(s.sub - s.offerOff)}</b>${saleDisc ? ` · now: ${esc(discLabel())}` : ''}</p>
+    <div class="np-quick">${[5, 10, 15, 20, 25, 50].map(p => `<button class="btn" data-pct="${p}">${p}% off</button>`).join('')}</div>
+    <div class="actions"><button class="btn" data-a="amt">£ off…</button><button class="btn" data-a="pctc">Other %…</button>${saleDisc ? '<button class="btn danger" data-a="rm">Remove discount</button>' : ''}<span class="spacer"></span><button class="btn" data-a="no">Cancel</button></div>
+    <p class="muted" style="margin-bottom:0">To discount one item, tap it in the sale and choose "Change price / discount".</p>`, 'narrow');
+  b.onclick = async e => {
+    const t = e.target.closest('button'); if (!t) return;
+    const a = t.dataset.a;
+    if (t.dataset.pct) { saleDisc = { type: 'pct', value: +t.dataset.pct }; closeModal(); renderBasket(); return; }
+    if (a === 'no') return closeModal();
+    if (a === 'rm') { saleDisc = null; closeModal(); renderBasket(); return; }
+    if (a === 'amt') {
+      closeModal();
+      const v = await numpad('Amount off this sale', { okLabel: 'Apply discount', hint: `Total before discount <b class="price">${gbp(s.sub - s.offerOff)}</b>` });
+      if (v && v <= s.sub - s.offerOff) { saleDisc = { type: 'amt', value: v }; renderBasket(); } else if (v) toast('The discount can\'t be more than the total');
+    }
+    if (a === 'pctc') {
+      closeModal();
+      const v = await numpad('Percent off the whole sale', { count: true, okLabel: 'Apply discount', hint: 'Type a whole number, e.g. 12 for 12% off' });
+      if (v && v <= 100) { saleDisc = { type: 'pct', value: v }; renderBasket(); } else if (v) toast('A percentage can\'t be more than 100');
+    }
+  };
+};
 $('#btnReprint').onclick = () => lastSale ? printReceipt(lastSale) : toast('No sale yet this session');
 // ---------- cash drawer ----------
 // The drawer is plugged into the receipt printer. "drawer-helper.ps1" (started by Start Till.bat) sends the
@@ -1069,12 +1218,31 @@ async function checkDrawer() {
 
 // ---------- offline product names (loaded from a file, kept on this device) ----------
 // File format: one product per line, "barcode<TAB>name". Plain .tsv or gzip-compressed .tsv.gz.
-async function readTextFile(file) {
+// The file is read in pieces and saved 5,000 names at a time, so even a list of millions of products
+// never has to fit in memory at once. onBatch(rows, totalSoFar) is called for each batch.
+async function streamCatalogFile(file, onBatch) {
+  let stream = file.stream();
   if (/\.gz$/i.test(file.name)) {
     if (typeof DecompressionStream !== 'function') throw new Error('this device cannot open .gz files - use the .tsv version');
-    return new Response(file.stream().pipeThrough(new DecompressionStream('gzip'))).text();
+    stream = stream.pipeThrough(new DecompressionStream('gzip'));
   }
-  return file.text();
+  const reader = stream.pipeThrough(new TextDecoderStream()).getReader();
+  let rest = '', batch = [], total = 0;
+  const addLine = line => {
+    const t = line.indexOf('\t'); if (t < 6) return;
+    const b = line.slice(0, t).trim(), n = line.slice(t + 1).trim();
+    if (/^\d{6,14}$/.test(b) && n) batch.push({ b, n: n.slice(0, 120) });
+  };
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    const lines = (rest + value).split('\n'); rest = lines.pop();
+    for (const line of lines) addLine(line);
+    if (batch.length >= 5000) { total += batch.length; await onBatch(batch, total); batch = []; }
+  }
+  if (rest) addLine(rest);
+  if (batch.length) { total += batch.length; await onBatch(batch, total); }
+  return total;
 }
 async function showCatInfo() {
   const n = await req(os('catalog').count()), c = cfg.catalog;
@@ -1087,26 +1255,24 @@ $('#catLoad').onclick = () => $('#catFile').click();
 $('#catFile').onchange = async e => {
   const file = e.target.files[0]; e.target.value = ''; if (!file) return;
   const prog = $('#catProgress');
+  const btn = $('#catLoad'); btn.disabled = true;
   try {
     prog.textContent = 'Reading file…';
-    const text = await readTextFile(file), rows = [];
-    for (const line of text.split('\n')) {
-      const t = line.indexOf('\t'); if (t < 6) continue;
-      const b = line.slice(0, t).trim(), n = line.slice(t + 1).trim();
-      if (/^\d{6,14}$/.test(b) && n) rows.push({ b, n: n.slice(0, 120) });
-    }
-    if (!rows.length) { prog.textContent = '✖ That file has no product names in it.'; return; }
-    const clear = db.transaction('catalog', 'readwrite'); clear.objectStore('catalog').clear(); await txDone(clear);
-    for (let i = 0; i < rows.length; i += 5000) {
+    const t0 = Date.now(); let cleared = false;
+    const total = await streamCatalogFile(file, async (rows, soFar) => {
+      // only replace the old list once the new file has proved it contains product names
+      if (!cleared) { const c = db.transaction('catalog', 'readwrite'); c.objectStore('catalog').clear(); await txDone(c); cleared = true; }
       const tx = db.transaction('catalog', 'readwrite'), st = tx.objectStore('catalog');
-      for (let j = i; j < Math.min(i + 5000, rows.length); j++) st.put(rows[j]);
+      for (const r of rows) st.put(r);
       await txDone(tx);
-      prog.textContent = `Loading… ${Math.min(i + 5000, rows.length).toLocaleString('en-GB')} of ${rows.length.toLocaleString('en-GB')}`;
-    }
+      prog.textContent = `Loading… ${soFar.toLocaleString('en-GB')} product names so far (please wait, don't close the till)`;
+    });
+    if (!total) { prog.textContent = '✖ That file has no product names in it - your existing list was left as it was.'; return; }
     cfg.catalog = { loaded: Date.now(), file: file.name }; await saveCfg();
-    prog.textContent = `✔ Loaded ${rows.length.toLocaleString('en-GB')} product names.`;
+    prog.textContent = `✔ Loaded ${total.toLocaleString('en-GB')} product names in ${Math.round((Date.now() - t0) / 1000)} seconds.`;
     showCatInfo();
   } catch (err) { prog.textContent = '✖ Could not load that file: ' + err.message; }
+  finally { btn.disabled = false; }
 };
 $('#catClear').onclick = async () => {
   if (!(await ask('Remove the offline product list from this device?<br><br>Your own products and prices are not affected.', { yes: 'Remove', danger: true }))) return;
@@ -1139,11 +1305,15 @@ $('#payCard').onclick = async () => {
 };
 
 async function completeSale(method, tendered) {
-  const sign = refundMode ? -1 : 1, total = sign * basketTotal();
+  const sign = refundMode ? -1 : 1, sums = basketSums(), total = sign * sums.total;
+  // offers and discounts are saved as their own lines (barcode OFFER / DISCOUNT) so receipts and reports show them
+  const items = basket.map(l => ({ barcode: l.barcode, name: l.name, qty: sign * l.qty, unit: l.unit }))
+    .concat(sums.deals.map(d => ({ barcode: 'OFFER', name: 'Offer: ' + d.label + (d.times > 1 ? ` (x${d.times})` : ''), qty: sign, unit: -d.discount })))
+    .concat(sums.manualOff ? [{ barcode: 'DISCOUNT', name: discLabel(), qty: sign, unit: -sums.manualOff }] : []);
   const sale = {
-    ts: Date.now(), refund: refundMode, method,
-    items: basket.map(l => ({ barcode: l.barcode, name: l.name, qty: sign * l.qty, unit: l.unit })),
+    ts: Date.now(), refund: refundMode, method, items,
     total, tendered, change: method === 'cash' && !refundMode ? tendered - total : 0,
+    saved: sign * (sums.offerOff + sums.manualOff),
   };
   const qtyBy = {}; for (const it of sale.items) qtyBy[it.barcode] = (qtyBy[it.barcode] || 0) + it.qty;
   const tx = db.transaction(['sales', 'products'], 'readwrite');
@@ -1154,7 +1324,7 @@ async function completeSale(method, tendered) {
     g.onsuccess = () => { const p = g.result; if (p && isNum(p.stock)) { p.stock -= q; ps.put(p); } };
   }
   await txDone(tx);
-  lastSale = sale; basket = []; refundMode = false; ageOk = 0; renderBasket();
+  lastSale = sale; basket = []; refundMode = false; ageOk = 0; saleDisc = null; renderBasket();
   if (method === 'cash') openDrawer(); // cash sale or cash refund: pop the drawer (no paper)
   if (cfg.printMode === 'all') printReceipt(sale);
   const b = openModal(`<h2>${sale.refund ? 'Refund complete' : 'Sale complete'}</h2>
@@ -1193,6 +1363,7 @@ function printReceipt(s) {
     <table><tr class="big"><td>TOTAL</td><td class="r">${gbp(s.total)}</td></tr>
     <tr><td>${s.method === 'cash' ? 'Cash' : 'Card'}</td><td class="r">${gbp(s.tendered)}</td></tr>
     ${s.change ? `<tr><td>Change</td><td class="r">${gbp(s.change)}</td></tr>` : ''}</table><hr>
+    ${s.saved > 0 ? `<div class="c big">You saved ${gbp(s.saved)}</div><hr>` : ''}
     <div class="c">${esc(cfg.footer)}</div><br>`);
 }
 
@@ -1208,11 +1379,15 @@ function openProductEditor(code, { fromTill = false } = {}) {
         <label>Barcode<input id="fBarcode" inputmode="numeric" autocomplete="off" ${isNew ? '' : 'readonly'}></label>
         <label>Selling price £<input id="fPrice" inputmode="decimal" autocomplete="off"></label>
         <label class="wide">Product name<input id="fName" autocomplete="off"></label>
+        <div class="wide pricehint" id="priceHint" hidden></div>
         <label>Stock count (leave blank to not track)<input id="fStock" inputmode="numeric" autocomplete="off"></label>
         <label>Age restriction<select id="fAge"><option value="0">None</option><option value="16">16+</option><option value="18">18+ (alcohol, tobacco, vapes, knives…)</option></select></label>
         <label class="chk"><input type="checkbox" id="fPmp"> Price-marked pack (PMP)</label>
         <label class="chk"><input type="checkbox" id="fOpen"> Ask for price each time</label>
         <label class="chk wide"><input type="checkbox" id="fQuick"> Show as a quick key on the till</label>
+        <label>Multi-buy offer (optional)<span class="offerrow"><input id="fOfferQty" inputmode="numeric" autocomplete="off" placeholder="2" aria-label="How many"> for £ <input id="fOfferPrice" inputmode="decimal" autocomplete="off" placeholder="2.50" aria-label="Offer price"></span></label>
+        <label>Mix &amp; match name (optional)<input id="fOfferName" autocomplete="off" placeholder="e.g. Red Bull 250ml"></label>
+        <p class="muted wide" style="margin:0;font-size:14px">Offer example: <b>2</b> for £<b>2.50</b>. Products with the same mix &amp; match name count together (e.g. any 2 Red Bull flavours). Leave both offer boxes empty for no offer.</p>
       </div>
       <div class="actions">${isNew ? '' : '<button class="btn danger" data-a="del">Delete</button>'}<span class="spacer"></span>
         <button class="btn" data-a="no">Cancel</button><button class="btn primary" data-a="save">${fromTill ? 'Save & add to sale' : 'Save'}</button></div>`, 'wide', 'editor');
@@ -1221,6 +1396,27 @@ function openProductEditor(code, { fromTill = false } = {}) {
     f('fPrice').value = p.price ? (p.price / 100).toFixed(2) : '';
     f('fStock').value = isNum(p.stock) ? p.stock : '';
     f('fAge').value = String(p.age || 0); f('fPmp').checked = !!p.pmp; f('fOpen').checked = !!p.open; f('fQuick').checked = !!p.quick;
+    if (p.offer) { f('fOfferQty').value = p.offer.qty; f('fOfferPrice').value = (p.offer.price / 100).toFixed(2); f('fOfferName').value = p.offer.name || ''; }
+
+    // guessed price from similar products: filled in for new/unpriced products, the user corrects it if wrong
+    const hint = f('priceHint'); let hinted = null, hintTimer = 0, autoPrice = '';
+    const showHint = async () => {
+      if (!isNew && p.price) return;
+      hinted = guessPrice(f('fBarcode').value.trim(), f('fName').value, (await dbAll('products')).filter(x => !x.guessed));
+      const typed = f('fPrice').value.trim(), mine = typed && typed !== autoPrice; // never overwrite a price the user typed
+      if (!mine) { autoPrice = hinted ? (hinted.price / 100).toFixed(2) : ''; f('fPrice').value = autoPrice; if (hinted && hinted.pmp) f('fPmp').checked = true; }
+      if (!hinted) { hint.hidden = true; return; }
+      const g = hinted;
+      const why = g.pmp ? `price-marked pack <b>${gbp(g.price)}</b>`
+        : g.rough ? `<b>rough guess ${gbp(g.price)}</b> (typical for ${g.n} similar items this size)`
+        : `similar items sell for <b>${gbp(g.price)}</b> – like ${g.like.map(x => esc(x.name)).join(', ')}`;
+      hint.innerHTML = `<span>${mine ? 'Suggestion:' : 'Price filled in:'} ${why}. ${g.mixed || g.rough ? 'Prices vary, so please check it.' : 'Please check it.'}</span>
+        ${mine ? `<button class="btn small" data-a="useprice">Use ${gbp(g.price)}</button>` : ''}`;
+      hint.hidden = false;
+    };
+    f('fName').addEventListener('input', () => { clearTimeout(hintTimer); hintTimer = setTimeout(showHint, 300); });
+    if (!isNew && !p.price) showHint();
+    else if (p.guessed) { hint.innerHTML = '<span>This price was <b>guessed</b> from similar items. Check it and tap Save.</span>'; hint.hidden = false; }
 
     if (isNew && code) {
       lookupName(code).then(r => {
@@ -1230,10 +1426,12 @@ function openProductEditor(code, { fromTill = false } = {}) {
           if (guessAge(r.name, r.categories, r.allCats)) f('fAge').value = '18';
           st.innerHTML = `Found in ${r.source === 'offline' ? 'the offline product list' : 'Open Food Facts'}${r.categories ? ` (<i>${esc(r.categories)}</i>)` : ''}. Check the name and add your price.`;
         } else {
-          st.textContent = r.source === 'offline' ? 'Not in the offline product list. Please type the product name.'
+          st.textContent = r.listEmpty ? 'No offline product list on this device yet (Settings → Product names → Load product names file). Please type the product name.'
+            : r.source === 'offline' ? 'Not in the offline product list. Please type the product name.'
             : r.status === 'offline' ? 'Not in the offline list and no internet. Please type the product name.' : 'Not found. Please type the product name.';
           f('fName').focus();
         }
+        showHint();
       });
     } else if (!code) f('fBarcode').focus();
 
@@ -1241,6 +1439,7 @@ function openProductEditor(code, { fromTill = false } = {}) {
     b.onclick = async e => {
       const a = actOf(e.target); if (!a) return;
       if (a === 'no') return finish(null);
+      if (a === 'useprice') { if (hinted) { f('fPrice').value = autoPrice = (hinted.price / 100).toFixed(2); if (hinted.pmp) f('fPmp').checked = true; showHint(); } return; }
       if (a === 'del') {
         if (!(await ask(`Delete <b>${esc(p.name)}</b>? Past sales are kept.`, { yes: 'Delete', danger: true }))) { openProductEditor(p.barcode, { fromTill }).then(resolve); return; }
         await dbDel('products', p.barcode); await refreshQuick(); toast('Product deleted'); return resolve(null);
@@ -1252,9 +1451,20 @@ function openProductEditor(code, { fromTill = false } = {}) {
         if (!name) return toast('Product name is required');
         if (fromTill && !price && !open) return toast('Enter a selling price (or tick "Ask for price each time")');
         if (isNew && await dbGet('products', bc)) return toast('A product with that barcode already exists');
+        // multi-buy offer: both boxes empty = no offer
+        const oqTxt = f('fOfferQty').value.trim(), opTxt = f('fOfferPrice').value.trim();
+        let offer = null;
+        if (oqTxt || opTxt) {
+          const oq = parseInt(oqTxt, 10), op = toPence(opTxt);
+          if (!(oq >= 2) || !op) return toast('Offer needs a quantity of 2 or more and a price, e.g. 2 for £2.50');
+          if (open) return toast('Offers can\'t be used with "Ask for price each time"');
+          if (price && op >= oq * price) return toast(`That's not a saving: ${oq} × ${gbp(price)} = ${gbp(oq * price)}`);
+          offer = { qty: oq, price: op, name: f('fOfferName').value.trim() };
+        }
         const stockTxt = f('fStock').value.trim();
         Object.assign(p, {
-          barcode: bc, name, price: price || 0, open,
+          barcode: bc, name, price: price || 0, open, offer,
+          guessed: isNew || !existing.price ? !!price && f('fPrice').value.trim() === autoPrice : false, // saving a guessed product = checked
           stock: stockTxt === '' ? null : parseInt(stockTxt, 10), age: +f('fAge').value, pmp: f('fPmp').checked, quick: f('fQuick').checked, updated: Date.now(),
         });
         await dbPut('products', p); await refreshQuick();
@@ -1274,9 +1484,11 @@ function renderProducts() {
   if (f === 'low') list = list.filter(p => isNum(p.stock) && p.stock <= 3);
   if (f === 'quick') list = list.filter(p => p.quick);
   if (f === 'age') list = list.filter(p => p.age);
+  if (f === 'offer') list = list.filter(p => p.offer);
+  if (f === 'guessed') list = list.filter(p => p.guessed);
   const shown = list.slice(0, 300);
   $('#pList').innerHTML = shown.map(p => {
-    return `<tr data-b="${esc(p.barcode)}"><td>${esc(p.name)}${p.quick ? '<span class="tag blue">quick key</span>' : ''}${p.age ? `<span class="tag red">${p.age}+</span>` : ''}${p.pmp ? '<span class="tag">PMP</span>' : ''}</td>
+    return `<tr data-b="${esc(p.barcode)}"><td>${esc(p.name)}${p.quick ? '<span class="tag blue">quick key</span>' : ''}${p.age ? `<span class="tag red">${p.age}+</span>` : ''}${p.pmp ? '<span class="tag">PMP</span>' : ''}${p.offer ? `<span class="tag green">${p.offer.qty} for ${gbp(p.offer.price)}</span>` : ''}${p.guessed ? '<span class="tag amber">price guessed</span>' : ''}</td>
       <td class="muted">${esc(p.barcode)}</td><td class="r price">${p.open ? 'ask' : p.price ? gbp(p.price) : '<span style="color:var(--bad)">none</span>'}</td>
       <td class="r${isNum(p.stock) && p.stock <= 3 ? ' lowstock' : ''}">${isNum(p.stock) ? p.stock : '–'}</td></tr>`;
   }).join('') || `<tr><td colspan="4"class="muted" style="text-align:center;padding:30px">No products found</td></tr>`;
@@ -1286,6 +1498,24 @@ $('#pSearch').oninput = renderProducts;
 $('#pFilter').onchange = renderProducts;
 $('#pList').onclick = async e => { const r = e.target.closest('tr[data-b]'); if (!r) return; await openProductEditor(r.dataset.b); loadProducts(); };
 $('#pAdd').onclick = async () => { await openProductEditor(''); loadProducts(); };
+// give every unpriced product a guessed price (marked "price guessed" until it's checked)
+$('#pFill').onclick = async () => {
+  const all = await dbAll('products'), todo = all.filter(p => !p.price && !p.open);
+  if (!todo.length) return toast('Every product already has a price');
+  if (!(await ask(`Guess prices for <b>${todo.length}</b> product${todo.length === 1 ? '' : 's'} with no price, from similar products you already sell?<br><br>They'll be marked <b>price guessed</b> so you can check them (filter: Guessed prices).`, { yes: 'Fill prices' }))) return;
+  let close = 0, rough = 0;
+  const priced = all.filter(p => p.price && !p.open && !p.guessed); // guess only from real prices, never from other guesses
+  const tx = db.transaction('products', 'readwrite'), st = tx.objectStore('products');
+  for (const p of todo) {
+    const g = guessPrice(p.barcode, p.name, priced); if (!g) continue;
+    p.price = g.price; p.guessed = true; if (g.pmp) p.pmp = true; p.updated = Date.now();
+    g.rough ? rough++ : close++; st.put(p);
+  }
+  await txDone(tx); await refreshQuick();
+  const left = todo.length - close - rough;
+  await ask(`Filled <b>${close + rough}</b> price${close + rough === 1 ? '' : 's'}: ${close} from similar items, ${rough} rough guess${rough === 1 ? '' : 'es'}.${left ? `<br><br><b>${left}</b> had nothing similar to go on - ${left === 1 ? 'it\'s' : 'they\'re'} still under "No price yet".` : ''}`, { yes: 'OK', no: '' });
+  $('#pFilter').value = close + rough ? 'guessed' : 'noprice'; loadProducts();
+};
 
 // ---------- stock in (deliveries) ----------
 let stockList = [];
@@ -1468,11 +1698,15 @@ let lastReport = null;
 async function runReport() {
   const from = $('#rFrom').value, to = $('#rTo').value; if (!from || !to) return;
   const sales = await salesBetween(from, to);
-  const r = { from, to, count: 0, gross: 0, refunds: 0, refundCount: 0, cash: 0, card: 0, items: {} };
+  const r = { from, to, count: 0, gross: 0, refunds: 0, refundCount: 0, cash: 0, card: 0, items: {}, offers: 0, discounts: 0 };
   for (const s of sales) {
     if (s.refund) { r.refundCount++; r.refunds += s.total; } else { r.count++; r.gross += s.total; }
     r[s.method] += s.total;
-    for (const it of s.items) { const k = it.barcode + '|' + it.name; r.items[k] = r.items[k] || { name: it.name, qty: 0, value: 0 }; r.items[k].qty += it.qty; r.items[k].value += it.qty * it.unit; }
+    for (const it of s.items) {
+      // offer / discount lines are money given off, not products sold
+      if (it.barcode === 'OFFER') { r.offers -= it.qty * it.unit; continue; }
+      if (it.barcode === 'DISCOUNT') { r.discounts -= it.qty * it.unit; continue; }
+      const k = it.barcode + '|' + it.name; r.items[k] = r.items[k] || { name: it.name, qty: 0, value: 0 }; r.items[k].qty += it.qty; r.items[k].value += it.qty * it.unit; }
   }
   r.net = r.gross + r.refunds; r.sales = sales;
   r.noSales = (await req(os('drawer').getAll())).filter(d => d.ts >= dayStart(from) && d.ts < dayStart(to) + 86400000).length;
@@ -1487,6 +1721,8 @@ async function runReport() {
       <div class="stat"><span>Card</span><b>${gbp(r.card)}</b></div>
       <div class="stat"><span>Drawer opened, no sale</span><b>${r.noSales}</b></div>
       <div class="stat"><span>Average basket</span><b>${gbp(r.count ? Math.round(r.gross / r.count) : 0)}</b></div>
+      <div class="stat"><span>Multi-buy savings given</span><b>${gbp(r.offers)}</b></div>
+      <div class="stat"><span>Manual discounts given</span><b>${gbp(r.discounts)}</b></div>
     </div>
     <h3>Best sellers</h3>
     <table class="tbl"><thead><tr><th>Product</th><th class="r">Qty</th><th class="r">Value</th></tr></thead><tbody>
@@ -1496,7 +1732,7 @@ function printReport() {
   const r = lastReport; if (!r) return;
   printHtml(`<div class="c big">${esc(cfg.shopName)}</div><div class="c">SALES REPORT</div><div class="c">${r.from === r.to ? r.from : r.from + ' to ' + r.to}</div><div class="c">Printed ${dt(Date.now())}</div><hr>
     <table><tr><td>Sales (${r.count})</td><td class="r">${gbp(r.gross)}</td></tr><tr><td>Refunds (${r.refundCount})</td><td class="r">${gbp(r.refunds)}</td></tr>
-    <tr class="big"><td>NET</td><td class="r">${gbp(r.net)}</td></tr><tr><td>Cash</td><td class="r">${gbp(r.cash)}</td></tr><tr><td>Card</td><td class="r">${gbp(r.card)}</td></tr><tr><td>No sale (drawer)</td><td class="r">${r.noSales}</td></tr></table><hr>
+    <tr class="big"><td>NET</td><td class="r">${gbp(r.net)}</td></tr><tr><td>Cash</td><td class="r">${gbp(r.cash)}</td></tr><tr><td>Card</td><td class="r">${gbp(r.card)}</td></tr><tr><td>No sale (drawer)</td><td class="r">${r.noSales}</td></tr><tr><td>Multi-buy savings</td><td class="r">${gbp(r.offers)}</td></tr><tr><td>Manual discounts</td><td class="r">${gbp(r.discounts)}</td></tr></table><hr>
     <div>Counted cash: ____________</div><br><div>Signed: ____________</div><br>`);
 }
 function setToday() { const t = ymd(new Date()); $('#rFrom').value = t; $('#rTo').value = t; runReport(); }
@@ -1649,7 +1885,7 @@ window.addEventListener('online', tick); window.addEventListener('offline', tick
 
 // offline support when served from a web address (e.g. installed on an iPad home screen)
 // When a new version arrives, reload once - but never in the middle of a sale or delivery.
-const APP_VERSION = '10';
+const APP_VERSION = '13';
 $('#appVer').textContent = APP_VERSION;
 if ('serviceWorker' in navigator && location.protocol.indexOf('http') === 0) {
   const hadController = !!navigator.serviceWorker.controller;
